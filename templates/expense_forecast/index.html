@@ -55,9 +55,11 @@
     </div>
 
     <!-- Display the plot in a responsive container -->
+    {% if plot_data %}
     <div class="mt-4">
-        <img src="{% static 'img/forecast_plot.png' %}" alt="Expense Forecast Plot" class="img-fluid">
+        <img src="data:image/png;base64,{{ plot_data }}" alt="Expense Forecast Plot" class="img-fluid">
     </div>
+    {% endif %}
     {% endif %}
 </div>
 {% endblock content %}

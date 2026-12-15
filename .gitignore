@@ -9,10 +9,15 @@ env/
 # Django
 *.log
 local_settings.py
-db.sqlite3
+*.sqlite3
 mydatabase
 media/
 staticfiles/
+static/img/forecast_plot.png
+
+# Generated reports
+weekly_report_*.xlsx
+monthly_report_*.xlsx
 
 # Environment and secrets
 .env

@@ -1,160 +1,184 @@
-from django.shortcuts import render, redirect, HttpResponseRedirect, get_object_or_404
-from django.contrib.auth.decorators import login_required
-from django.views.decorators.http import require_POST
-from .models import Category, Expense
-from django.contrib import messages
-from django.contrib.auth.models import User
-from django.core.paginator import Paginator
+import datetime
 import json
-from django.http import JsonResponse
-from userpreferences.models import UserPreference
-import datetime
-import requests
-import pandas as pd
-from sklearn.feature_extraction.text import TfidfVectorizer
-from django.contrib.sessions.models import Session
-from datetime import date
-import requests
-import pandas as pd
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.ensemble import RandomForestClassifier
-from nltk.tokenize import word_tokenize
-from nltk.corpus import stopwords
-import nltk
-from django.contrib.auth.decorators import login_required
-from django.shortcuts import render, redirect
-from django.contrib import messages
-import datetime
-from .models import ExpenseLimit
-from django.core.mail import send_mail
+import logging
+import math
+
 from django.conf import settings
-data = pd.read_csv('dataset.csv')
+from django.contrib import messages
+from django.contrib.auth.decorators import login_required
+from django.core.mail import send_mail
+from django.core.paginator import Paginator
+from django.db.models import Q, Sum
+from django.http import JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_POST
 
-# Preprocessing
-stop_words = set(stopwords.words('english'))
+from userpreferences.models import UserPreference
 
-def preprocess_text(text):
-    tokens = word_tokenize(text.lower())
-    tokens = [t for t in tokens if t.isalnum() and t not in stop_words]
-    return ' '.join(tokens)
+from .models import Category, Expense, ExpenseLimit
 
-data['clean_description'] = data['description'].apply(preprocess_text)
+logger = logging.getLogger(__name__)
 
-# Feature extraction
-tfidf_vectorizer = TfidfVectorizer()
-X = tfidf_vectorizer.fit_transform(data['clean_description'])
+MAX_AMOUNT = 1_000_000_000
+MAX_DESCRIPTION_LENGTH = 2000
 
-# Train a RandomForestClassifier
-model = RandomForestClassifier()
-model.fit(X, data['category'])
+
+def parse_amount(raw):
+    """Return a finite, positive amount as float, or None when invalid."""
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value <= 0 or value > MAX_AMOUNT:
+        return None
+    return value
+
+
+def _parse_date(raw):
+    try:
+        return datetime.datetime.strptime(str(raw).strip(), '%Y-%m-%d').date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_search_text(request):
+    try:
+        payload = json.loads(request.body or b'{}')
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get('searchText')
+    if not isinstance(value, str):
+        return None
+    return value.strip()[:100]
+
+
 @login_required(login_url='/authentication/login')
 def search_expenses(request):
-    if request.method == 'POST':
-        search_str = json.loads(request.body).get('searchText')
-        expenses = Expense.objects.filter(
-            amount__istartswith=search_str, owner=request.user) | Expense.objects.filter(
-            date__istartswith=search_str, owner=request.user) | Expense.objects.filter(
-            description__icontains=search_str, owner=request.user) | Expense.objects.filter(
-            category__icontains=search_str, owner=request.user)
-        data = expenses.values()
-        return JsonResponse(list(data), safe=False)
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+    search_str = _read_search_text(request)
+    if search_str is None:
+        return JsonResponse({'error': 'Invalid search request'}, status=400)
+    if not search_str:
+        return JsonResponse([], safe=False)
+
+    expenses = Expense.objects.filter(owner=request.user).filter(
+        Q(amount__istartswith=search_str)
+        | Q(date__istartswith=search_str)
+        | Q(description__icontains=search_str)
+        | Q(category__icontains=search_str)
+    ).values('amount', 'category', 'description', 'date')
+    return JsonResponse(list(expenses), safe=False)
 
 
 @login_required(login_url='/authentication/login')
 def index(request):
-    categories = Category.objects.all()
     expenses = Expense.objects.filter(owner=request.user)
 
     sort_order = request.GET.get('sort')
-
-    if sort_order == 'amount_asc':
-        expenses = expenses.order_by('amount')
-    elif sort_order == 'amount_desc':
-        expenses = expenses.order_by('-amount')
-    elif sort_order == 'date_asc':
-        expenses = expenses.order_by('date')
-    elif sort_order == 'date_desc':
-        expenses = expenses.order_by('-date')
+    ordering = {
+        'amount_asc': 'amount',
+        'amount_desc': '-amount',
+        'date_asc': 'date',
+        'date_desc': '-date',
+    }.get(sort_order, '-date')
+    expenses = expenses.order_by(ordering)
 
     paginator = Paginator(expenses, 5)
-    page_number = request.GET.get('page')
-    page_obj = Paginator.get_page(paginator, page_number)
-    try:
-        currency = UserPreference.objects.get(user=request.user).currency
-    except:
-        currency=None
+    page_obj = paginator.get_page(request.GET.get('page'))
 
-    total = page_obj.paginator.num_pages
+    currency = None
+    preference = UserPreference.objects.filter(user=request.user).first()
+    if preference is not None:
+        currency = preference.currency
+
     context = {
-        'expenses': expenses,
+        'expenses': page_obj,
         'page_obj': page_obj,
         'currency': currency,
-        'total': total,
+        'total': page_obj.paginator.num_pages,
         'sort_order': sort_order,
-
     }
     return render(request, 'expenses/index.html', context)
 
-daily_expense_amounts = {}
 
 @login_required(login_url='/authentication/login')
 def add_expense(request):
     categories = Category.objects.all()
     context = {
         'categories': categories,
-        'values': request.POST
+        'values': request.POST,
     }
     if request.method == 'GET':
         return render(request, 'expenses/add_expense.html', context)
 
-    if request.method == 'POST':
-        amount = request.POST['amount']
-        date_str = request.POST.get('expense_date')
-        
-        if not amount:
-            messages.error(request, 'Amount is required')
-            return render(request, 'expenses/add_expense.html', context)
-        description = request.POST['description']
-        date = request.POST['expense_date']
-        predicted_category = request.POST['category']
+    if request.method != 'POST':
+        return redirect('add-expenses')
 
-        if not description:
-            messages.error(request, 'description is required')
-            return render(request, 'expenses/add_expense.html', context)
-        
+    amount = parse_amount(request.POST.get('amount'))
+    description = (request.POST.get('description') or '').strip()
+    predicted_category = (request.POST.get('category') or '').strip()
+    expense_date = _parse_date(request.POST.get('expense_date'))
 
+    def error(message):
+        messages.error(request, message)
+        return render(request, 'expenses/add_expense.html', context)
+
+    if not request.POST.get('amount'):
+        return error('Amount is required')
+    if amount is None:
+        return error('Amount must be a positive number')
+    if not description:
+        return error('Description is required')
+    if len(description) > MAX_DESCRIPTION_LENGTH:
+        return error('Description is too long')
+    if not predicted_category:
+        return error('Category is required')
+    if len(predicted_category) > 266:
+        return error('Category is too long')
+    if expense_date is None:
+        return error('Invalid date format')
+    if expense_date > datetime.date.today():
+        return error('Date cannot be in the future')
+
+    user = request.user
+
+    limit = ExpenseLimit.objects.filter(owner=user).first()
+    daily_expense_limit = limit.daily_expense_limit if limit else 5000
+    try:
+        total_expenses_today = get_expense_of_day(user) + amount
+    except Exception:
+        logger.exception('Could not compute daily expense total')
+        total_expenses_today = amount
+
+    if total_expenses_today > daily_expense_limit:
+        # A failing mail server must never block saving the expense.
         try:
-            date = datetime.datetime.strptime(date_str, '%Y-%m-%d').date()
-            today = datetime.date.today()
+            send_mail(
+                'Daily Expense Limit Exceeded',
+                (
+                    f'Hello {user.username},\n\nYour expenses for today have exceeded '
+                    'your daily expense limit. Please review your expenses.'
+                ),
+                settings.EMAIL_HOST_USER,
+                [user.email] if user.email else [],
+                fail_silently=False,
+            )
+        except Exception:
+            logger.exception('Could not send daily limit email')
+        messages.warning(request, 'Your expenses for today exceed your daily expense limit')
 
-            if date > today:
-                messages.error(request, 'Date cannot be in the future')
-                return render(request, 'expenses/add_expense.html', context)
-            
-            user = request.user
-            expense_limits = ExpenseLimit.objects.filter(owner=user)
-            if expense_limits.exists():
-                daily_expense_limit = expense_limits.first().daily_expense_limit
-            else:
-                daily_expense_limit = 5000  
-
-            
-            total_expenses_today = get_expense_of_day(user) + float(amount)
-            if total_expenses_today > daily_expense_limit:
-                subject = 'Daily Expense Limit Exceeded'
-                message = f'Hello {user.username},\n\nYour expenses for today have exceeded your daily expense limit. Please review your expenses.'
-                from_email = settings.EMAIL_HOST_USER
-                to_email = [user.email]
-                send_mail(subject, message, from_email, to_email, fail_silently=False)
-                messages.warning(request, 'Your expenses for today exceed your daily expense limit')
-
-            Expense.objects.create(owner=request.user, amount=amount, date=date,
-                                   category=predicted_category, description=description)
-            messages.success(request, 'Expense saved successfully')
-            return redirect('expenses')
-        except ValueError:
-            messages.error(request, 'Invalid date format')
-            return render(request, 'expenses/add_expense.html', context)
+    Expense.objects.create(
+        owner=request.user,
+        amount=amount,
+        date=expense_date,
+        category=predicted_category,
+        description=description,
+    )
+    messages.success(request, 'Expense saved successfully')
+    return redirect('expenses')
 
 
 @login_required(login_url='/authentication/login')
@@ -164,59 +188,48 @@ def expense_edit(request, id):
     context = {
         'expense': expense,
         'values': expense,
-        'categories': categories
+        'categories': categories,
     }
     if request.method == 'GET':
         return render(request, 'expenses/edit-expense.html', context)
-    if request.method == 'POST':
-        amount = request.POST['amount']
-        date_str = request.POST.get('expense_date')
+    if request.method != 'POST':
+        return redirect('expense-edit', id=expense.id)
 
-        if not amount:
-            messages.error(request, 'Amount is required')
-            return render(request, 'expenses/edit-expense.html', context)
-        description = request.POST['description']
-        date = request.POST['expense_date']
-        category = request.POST['category']
+    amount = parse_amount(request.POST.get('amount'))
+    description = (request.POST.get('description') or '').strip()
+    category = (request.POST.get('category') or '').strip()
+    expense_date = _parse_date(request.POST.get('expense_date'))
 
-        if not description:
-            messages.error(request, 'description is required')
-            return render(request, 'expenses/edit-expense.html', context)
+    def error(message):
+        messages.error(request, message)
+        return render(request, 'expenses/edit-expense.html', context)
 
-        try:
-            # Convert the date string to a datetime object and validate the date
-            date = datetime.datetime.strptime(date_str, '%Y-%m-%d').date()
-            today = datetime.date.today()
+    if not request.POST.get('amount'):
+        return error('Amount is required')
+    if amount is None:
+        return error('Amount must be a positive number')
+    if not description:
+        return error('Description is required')
+    if len(description) > MAX_DESCRIPTION_LENGTH:
+        return error('Description is too long')
+    if not category:
+        return error('Category is required')
+    if len(category) > 266:
+        return error('Category is too long')
+    if expense_date is None:
+        return error('Invalid date format')
+    if expense_date > datetime.date.today():
+        return error('Date cannot be in the future')
 
-            if date > today:
-                messages.error(request, 'Date cannot be in the future')
-                return render(request, 'expenses/add_expense.html', context)
+    expense.owner = request.user
+    expense.amount = amount
+    expense.date = expense_date
+    expense.category = category
+    expense.description = description
+    expense.save()
+    messages.success(request, 'Expense saved successfully')
+    return redirect('expenses')
 
-            expense.owner = request.user
-            expense.amount = amount
-            expense. date = date
-            expense.category = category
-            expense.description = description
-
-            expense.save()
-            messages.success(request, 'Expense saved successfully')
-
-            return redirect('expenses')
-        except ValueError:
-            messages.error(request, 'Invalid date format')
-            return render(request, 'expenses/edit_income.html', context)
-
-        # expense.owner = request.user
-        # expense.amount = amount
-        # expense. date = date
-        # expense.category = category
-        # expense.description = description
-
-        # expense.save()
-
-        # messages.success(request, 'Expense updated  successfully')
-
-        # return redirect('expenses')
 
 @login_required(login_url='/authentication/login')
 @require_POST
@@ -226,73 +239,55 @@ def delete_expense(request, id):
     messages.success(request, 'Expense removed')
     return redirect('expenses')
 
+
 @login_required(login_url='/authentication/login')
 def expense_category_summary(request):
     todays_date = datetime.date.today()
-    six_months_ago = todays_date-datetime.timedelta(days=30*6)
-    expenses = Expense.objects.filter(owner=request.user,
-                                      date__gte=six_months_ago, date__lte=todays_date)
-    finalrep = {}
-
-    def get_category(expense):
-        return expense.category
-    category_list = list(set(map(get_category, expenses)))
-
-    def get_expense_category_amount(category):
-        amount = 0
-        filtered_by_category = expenses.filter(category=category)
-
-        for item in filtered_by_category:
-            amount += item.amount
-        return amount
-
-    for x in expenses:
-        for y in category_list:
-            finalrep[y] = get_expense_category_amount(y)
-
+    six_months_ago = todays_date - datetime.timedelta(days=30 * 6)
+    rows = (
+        Expense.objects.filter(
+            owner=request.user,
+            date__gte=six_months_ago,
+            date__lte=todays_date,
+        )
+        .values('category')
+        .annotate(amount=Sum('amount'))
+        .order_by('category')
+    )
+    finalrep = {row['category']: row['amount'] for row in rows}
     return JsonResponse({'expense_category_data': finalrep}, safe=False)
+
 
 @login_required(login_url='/authentication/login')
 def stats_view(request):
     return render(request, 'expenses/stats.html')
 
-@login_required(login_url='/authentication/login')
-def predict_category(description):
-    predict_category_url = 'http://localhost:8000/api/predict-category/'  # Use the correct URL path
-    data = {'description': description}
-    response = requests.post(predict_category_url, data=data)
-
-    if response.status_code == 200:
-        # Get the predicted category from the response
-        predicted_category = response.json().get('predicted_category')
-        return predicted_category
-    else:
-        # Handle the case where the prediction request failed
-        return None
-    
 
 @login_required(login_url='/authentication/login')
 @require_POST
 def set_expense_limit(request):
-    if request.method == "POST":
-        daily_expense_limit = request.POST.get('daily_expense_limit')
-        
-        existing_limit = ExpenseLimit.objects.filter(owner=request.user).first()
-        
-        if existing_limit:
-            existing_limit.daily_expense_limit = daily_expense_limit
-            existing_limit.save()
-        else:
-            ExpenseLimit.objects.create(owner=request.user, daily_expense_limit=daily_expense_limit)
-        
-        messages.success(request, "Daily Expense Limit Updated Successfully!")
-        return HttpResponseRedirect('/preferences/')
+    raw_limit = request.POST.get('daily_expense_limit')
+    try:
+        daily_expense_limit = int(str(raw_limit).strip())
+    except (TypeError, ValueError):
+        daily_expense_limit = None
+
+    if daily_expense_limit is None or daily_expense_limit <= 0 or daily_expense_limit > MAX_AMOUNT:
+        messages.error(request, 'Daily expense limit must be a positive whole number.')
+        return redirect('preferences')
+
+    existing_limit = ExpenseLimit.objects.filter(owner=request.user).first()
+    if existing_limit:
+        existing_limit.daily_expense_limit = daily_expense_limit
+        existing_limit.save(update_fields=['daily_expense_limit'])
     else:
-        return HttpResponseRedirect('/preferences/')
-    
+        ExpenseLimit.objects.create(owner=request.user, daily_expense_limit=daily_expense_limit)
+
+    messages.success(request, "Daily Expense Limit Updated Successfully!")
+    return redirect('preferences')
+
+
 def get_expense_of_day(user):
-    current_date=date.today()
-    expenses=Expense.objects.filter(owner=user,date=current_date)
-    total_expenses=sum(expense.amount for expense in expenses)
-    return total_expenses
-    
+    current_date = datetime.date.today()
+    expenses = Expense.objects.filter(owner=user, date=current_date)
+    return sum(expense.amount for expense in expenses)

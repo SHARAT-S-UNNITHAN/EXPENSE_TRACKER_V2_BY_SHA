@@ -35,3 +35,39 @@ class GoalOwnershipSecurityTests(TestCase):
         response = self.client.post(reverse('delete_goal', args=[self.goal.pk]))
         self.assertEqual(response.status_code, 404)
         self.assertTrue(Goal.objects.filter(pk=self.goal.pk).exists())
+
+
+class GoalValidationTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='goal-validation', password='test-password-123')
+        self.client.force_login(self.user)
+
+    def test_add_goal_rejects_end_before_start(self):
+        response = self.client.post(reverse('add_goal'), {
+            'name': 'Holiday', 'start_date': '2026-12-31', 'end_date': '2026-01-01', 'amount_to_save': '500.00',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Goal.objects.count(), 0)
+
+    def test_add_goal_rejects_non_positive_amount(self):
+        response = self.client.post(reverse('add_goal'), {
+            'name': 'Holiday', 'start_date': '2026-01-01', 'end_date': '2026-12-31', 'amount_to_save': '-5',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Goal.objects.count(), 0)
+
+    def test_add_goal_accepts_valid_goal(self):
+        response = self.client.post(reverse('add_goal'), {
+            'name': 'Holiday', 'start_date': '2026-01-01', 'end_date': '2026-12-31', 'amount_to_save': '500.00',
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(Goal.objects.get().owner, self.user)
+
+    def test_calculate_progress_handles_zero_target_and_clamps(self):
+        goal = Goal(owner=self.user, name='x', start_date=date(2026, 1, 1), end_date=date(2026, 12, 31),
+                    amount_to_save=0, current_saved_amount=0)
+        self.assertEqual(goal.calculate_progress()['saved_percentage'], 0)
+
+        goal.amount_to_save = 100
+        goal.current_saved_amount = 250
+        self.assertEqual(goal.calculate_progress()['saved_percentage'], 100)

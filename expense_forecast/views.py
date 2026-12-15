@@ -1,139 +1,105 @@
-# from django.shortcuts import render
-# import numpy as np
-# import pandas as pd
-# from statsmodels.tsa.arima.model import ARIMA
-# import matplotlib.pyplot as plt
-# from django.utils.timezone import now
-# from expenses.models import Expense
-# from django.http import HttpResponse
-# from django.contrib import messages
+import base64
+import io
+import logging
 
-# # Fetch the data from the Expense model and create the forecast
-# def forecast(request):
-#     # Fetch the latest 30 expenses for the current user
-#     expenses = Expense.objects.filter(owner=request.user).order_by('-date')[:30]
-
-#     # Check if there are enough expenses for forecasting
-#     if len(expenses) < 10:
-#         messages.error(request, "Not enough expenses to make a forecast. Please add more expenses.")
-#         return render(request, 'expense_forecast/index.html')
-
-#     # Create a DataFrame from the expenses
-#     data = pd.DataFrame({'Date': [expense.date for expense in expenses], 'Expenses': [expense.amount for expense in expenses]})
-#     data.set_index('Date', inplace=True)
-
-#     # Fit ARIMA model
-#     model = ARIMA(data['Expenses'], order=(5, 1, 0))
-#     model_fit = model.fit()
-
-#     # Forecast next 30 days of expenses starting from the next day
-#     forecast_steps = 30
-#     current_date = now().date()
-#     next_day = current_date + pd.DateOffset(days=1)
-#     forecast_index = pd.date_range(start=next_day, periods=forecast_steps, freq='D')
-
-#     # Predict the future expenses
-#     forecast = model_fit.forecast(steps=forecast_steps)
-
-#     # Create a DataFrame for the forecasted expenses
-#     forecast_data = pd.DataFrame({'Date': forecast_index, 'Forecasted_Expenses': forecast})
-    
-#     # Convert the forecast data to a list of dictionaries
-#     forecast_data_list = forecast_data.reset_index().to_dict(orient='records')
-
-#     # Create a plot but save it without displaying it
-#     plt.figure(figsize=(10, 6))
-#     plt.plot(data, label='Previous Expenses')
-#     plt.plot(forecast_index, forecast, label='Forecasted Expenses', color='red')
-#     plt.xlabel('Date')
-#     plt.ylabel('Expenses')
-#     plt.title('Expense Forecast for Next 30 Days')
-#     plt.legend()
-
-#     # Save the plot to a file without displaying it
-#     plot_file = 'static/img/forecast_plot.png'
-#     plt.savefig(plot_file)
-#     plt.close()
-
-#     # Pass the data to the template
-#     context = {
-#         'forecast_data': forecast_data_list,
-#         'plot_file': plot_file,
-#         'total_forecasted_expenses': np.sum(forecast),
-#     }
-
-#     return render(request, 'expense_forecast/index.html', context)
-
-from django.shortcuts import render
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from statsmodels.tsa.arima.model import ARIMA
-from django.utils.timezone import now
-from expenses.models import Expense
-from django.http import HttpResponse
 from django.contrib import messages
-import matplotlib.pyplot as plt
 from django.contrib.auth.decorators import login_required
+from django.db.models import Sum
+from django.shortcuts import render
+from django.utils.timezone import now
+from statsmodels.tsa.arima.model import ARIMA
+
+from expenses.models import Expense
+
+logger = logging.getLogger(__name__)
+
+MIN_FORECAST_POINTS = 10
+MAX_HISTORY_POINTS = 60
+FORECAST_STEPS = 30
 
 
-# Fetch the data from the Expense model and create the forecast
-@login_required(login_url='/authentication/login')
-def forecast(request):
-    # Fetch the latest 30 expenses for the current user
-    expenses = Expense.objects.filter(owner=request.user).order_by('-date')[:30]
-
-    # Check if there are enough expenses for forecasting
-    if len(expenses) < 10:
-        messages.error(request, "Not enough expenses to make a forecast. Please add more expenses.")
-        return render(request, 'expense_forecast/index.html')
-
-    # Create a DataFrame from the expenses
-    data = pd.DataFrame({'Date': [expense.date for expense in expenses], 'Expenses': [expense.amount for expense in expenses], 'Category': [expense.category for expense in expenses]})
+def _forecast_context(expenses):
+    data = pd.DataFrame({
+        'Date': [expense.date for expense in expenses],
+        'Expenses': [float(expense.amount) for expense in expenses],
+        'Category': [expense.category for expense in expenses],
+    })
     data.set_index('Date', inplace=True)
+    data.sort_index(inplace=True)
 
-    # Fit ARIMA model
-    model = ARIMA(data['Expenses'], order=(5, 1, 0))
+    model = ARIMA(data['Expenses'].values, order=(5, 1, 0))
     model_fit = model.fit()
 
-    # Forecast next 30 days of expenses starting from the next day
-    forecast_steps = 30
+    forecast = model_fit.forecast(steps=FORECAST_STEPS)
     current_date = now().date()
-    next_day = current_date + pd.DateOffset(days=1)
-    forecast_index = pd.date_range(start=next_day, periods=forecast_steps, freq='D')
+    forecast_index = pd.date_range(start=current_date + pd.DateOffset(days=1), periods=FORECAST_STEPS, freq='D')
+    forecast_values = np.asarray(forecast, dtype=float)
 
-    # Predict the future expenses
-    forecast = model_fit.forecast(steps=forecast_steps)
+    forecast_data = pd.DataFrame({
+        'Date': forecast_index,
+        'Forecasted_Expenses': forecast_values,
+    })
+    forecast_data_list = forecast_data.reset_index(drop=True).to_dict(orient='records')
 
-    # Create a DataFrame for the forecasted expenses
-    forecast_data = pd.DataFrame({'Date': forecast_index, 'Forecasted_Expenses': forecast})
-    
-    # Convert the forecast data to a list of dictionaries
-    forecast_data_list = forecast_data.reset_index().to_dict(orient='records')
+    # Render the chart in memory so one user's forecast is never written to a
+    # shared static file that other visitors could download.
+    figure, axes = plt.subplots(figsize=(10, 6))
+    try:
+        axes.plot(pd.to_datetime(data.index), data['Expenses'], label='Previous Expenses')
+        axes.plot(forecast_index, forecast_values, label='Forecasted Expenses', color='red')
+        axes.set_xlabel('Date')
+        axes.set_ylabel('Expenses')
+        axes.set_title('Expense Forecast for Next 30 Days')
+        axes.legend()
+        figure.autofmt_xdate()
+        buffer = io.BytesIO()
+        figure.savefig(buffer, format='png', bbox_inches='tight')
+        plot_data = base64.b64encode(buffer.getvalue()).decode('ascii')
+    finally:
+        plt.close(figure)
 
-    # Calculate total forecasted expenses
-    total_forecasted_expenses = np.sum(forecast)
-
-    # Calculate total forecasted expenses per category
-    category_forecasts = data.groupby('Category')['Expenses'].sum().to_dict()
-
-    # Create a plot but save it without displaying it
-    plt.figure(figsize=(10, 6))
-    plt.plot(data.index, data['Expenses'], label='Previous Expenses')
-    plt.plot(forecast_index, forecast, label='Forecasted Expenses', color='red')
-    plt.xlabel('Date')
-    plt.ylabel('Expenses')
-    plt.title('Expense Forecast for Next 30 Days')
-    plt.legend()
-
-    # Save the plot to a file without displaying it
-    plot_file = 'static/img/forecast_plot.png'
-    plt.savefig(plot_file)
-    plt.close()
-    # Pass the data to the template
-    context = {
+    return {
         'forecast_data': forecast_data_list,
-        'total_forecasted_expenses': total_forecasted_expenses,
-        'category_forecasts': category_forecasts,
+        'total_forecasted_expenses': float(np.sum(forecast_values)),
+        'category_forecasts': data.groupby('Category')['Expenses'].sum().to_dict(),
+        'plot_data': plot_data,
     }
+
+
+@login_required(login_url='/authentication/login')
+def forecast(request):
+    daily_rows = list(
+        Expense.objects.filter(owner=request.user)
+        .values('date')
+        .annotate(total=Sum('amount'))
+        .order_by('-date')[:MAX_HISTORY_POINTS]
+    )
+    if len(daily_rows) < MIN_FORECAST_POINTS:
+        messages.error(
+            request,
+            "Not enough expenses to make a forecast. Add expenses on at least "
+            f"{MIN_FORECAST_POINTS} different days first.",
+        )
+        return render(request, 'expense_forecast/index.html')
+
+    expenses = list(
+        Expense.objects.filter(owner=request.user)
+        .select_related()
+        .order_by('date')
+        .only('date', 'amount', 'category')
+    )
+    # Keep only the most recent MAX_HISTORY_POINTS days in the model.
+    cutoff = daily_rows[-1]['date']
+    expenses = [expense for expense in expenses if expense.date >= cutoff]
+
+    try:
+        context = _forecast_context(expenses)
+    except Exception:
+        logger.exception('Expense forecast failed')
+        messages.error(request, "We could not generate a forecast right now. Please try again later.")
+        return render(request, 'expense_forecast/index.html')
 
     return render(request, 'expense_forecast/index.html', context)

@@ -4,8 +4,11 @@
 <div class="container p-5">
     <h2>Goal List</h2>
 
+    {% if messages %}
+        {% include "partials/_messages.html" %}
+    {% endif %}
+
     {% for goal in goals %}
-    {% include "partials/_messages.html" %}
     <div id="goal-{{ goal.id }}"
         style="background-color: rgba(0, 128, 0, 0.2); padding: 20px; margin-bottom: 20px; border-radius: 5px;">
         <h3>{{ goal.name }}</h3>
@@ -20,14 +23,12 @@
                 {{ goal.calculate_progress.saved_percentage }}%
             </div>
         </div>
-
         {% else %}
         <p>Progress not available</p>
         {% endif %}
         <p class="mt-2"><strong>Daily Savings Required:</strong> &#8377;
-            {{goal.calculate_progress.daily_savings_required }}
+            {{ goal.calculate_progress.daily_savings_required }}
         </p>
-
 
         <form method="post" action="{% url 'add_amount' goal.id %}">
             {% csrf_token %}
@@ -36,15 +37,14 @@
                 {{ add_amount_form.additional_amount }}
             </div>
             <button type="submit" class="btn btn-primary btn-sm">Add Amount</button>
-
         </form>
         <form method="post" class="mt-2" action="{% url 'delete_goal' goal.id %}">
             {% csrf_token %}
             <button type="submit" class="btn btn-danger btn-sm">Delete Goal</button>
         </form>
     </div>
-
-
+    {% empty %}
+    <p>No goals yet. Create one to start tracking your savings.</p>
     {% endfor %}
 
     <a href="{% url 'add_goal' %}" class="btn btn-primary">Add Goal</a>

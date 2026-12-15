@@ -64,12 +64,15 @@ def add_amount(request, goal_id):
 def send_congratulatory_email(email, goal):
     subject = 'Congratulations on achieving your goal!'
     message = (
-        f'Dear User,\\n\\nCongratulations on achieving your goal "{goal.name}". '
-        f'You have successfully saved {goal.amount_to_save}.\\n\\n'
-        'Keep up the good work!\\n\\nBest regards,\\nThe Goal Tracker Team'
+        f'Dear User,\n\nCongratulations on achieving your goal "{goal.name}". '
+        f'You have successfully saved {goal.amount_to_save}.\n\n'
+        'Keep up the good work!\n\nBest regards,\nThe Goal Tracker Team'
     )
     if email:
-        send_mail(subject, message, None, [email], fail_silently=True)
+        try:
+            send_mail(subject, message, None, [email], fail_silently=True)
+        except Exception:
+            pass
 
 
 @login_required(login_url='/authentication/login')

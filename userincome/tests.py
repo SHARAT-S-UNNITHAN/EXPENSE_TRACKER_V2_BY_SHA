@@ -4,7 +4,7 @@ from django.contrib.auth.models import User
 from django.test import TestCase
 from django.urls import reverse
 
-from .models import UserIncome
+from .models import Source, UserIncome
 
 
 class IncomeOwnershipSecurityTests(TestCase):
@@ -46,3 +46,71 @@ class IncomeOwnershipSecurityTests(TestCase):
         csv_text = response.content.decode('utf-8')
         self.assertNotIn('Private salary record', csv_text)
         self.assertNotIn('900.0', csv_text)
+
+
+class IncomeValidationTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='income-user', password='test-password-123')
+        self.client.force_login(self.user)
+        self.source = Source.objects.create(name='Salary', owner=self.user)
+
+    def _payload(self, **overrides):
+        payload = {
+            'amount': '1500',
+            'description': 'Monthly salary',
+            'source': self.source.name,
+            'income_date': date.today().isoformat(),
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_add_income_rejects_negative_amount(self):
+        response = self.client.post(reverse('add-income'), self._payload(amount='-5'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(UserIncome.objects.count(), 0)
+
+    def test_add_income_rejects_source_not_owned_by_user(self):
+        other = User.objects.create_user(username='income-other-src', password='test-password-123')
+        Source.objects.create(name='Foreign Source', owner=other)
+        response = self.client.post(reverse('add-income'), self._payload(source='Foreign Source'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(UserIncome.objects.count(), 0)
+
+    def test_add_income_saves_valid_record(self):
+        response = self.client.post(reverse('add-income'), self._payload())
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(UserIncome.objects.get().owner, self.user)
+
+    def test_exports_reject_invalid_dates(self):
+        for name in ('export_pdf', 'export_csv', 'export_xlsx'):
+            with self.subTest(name=name):
+                response = self.client.get(reverse(name), {'start_date': 'bad', 'end_date': '2026-01-31'})
+                self.assertEqual(response.status_code, 400)
+                response = self.client.get(reverse(name))
+                self.assertEqual(response.status_code, 400)
+
+    def test_generate_report_rejects_reversed_range(self):
+        response = self.client.post(
+            reverse('generate-report'),
+            {'start_date': '2026-02-01', 'end_date': '2026-01-01'},
+        )
+        self.assertEqual(response.status_code, 302)
+
+    def test_summary_monthly_ignores_same_month_previous_year(self):
+        today = date.today()
+        UserIncome.objects.create(owner=self.user, amount=100, date=today, description='now', source='Salary')
+        try:
+            last_year = today.replace(year=today.year - 1)
+        except ValueError:
+            last_year = today.replace(year=today.year - 1, day=28)
+        UserIncome.objects.create(owner=self.user, amount=999, date=last_year, description='old', source='Salary')
+        response = self.client.get(reverse('income-summary'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context['monthly_income'], 100)
+
+    def test_get_monthly_income_accumulates_entries(self):
+        today = date.today()
+        UserIncome.objects.create(owner=self.user, amount=100, date=today, description='a', source='Salary')
+        UserIncome.objects.create(owner=self.user, amount=50, date=today, description='b', source='Salary')
+        response = self.client.get(reverse('get_monthly_data'))
+        self.assertEqual(response.json()['monthly_data'][today.month - 1], 150)

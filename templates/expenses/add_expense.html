@@ -9,7 +9,7 @@
     <nav aria-label="breadcrumb">
         <ol class="breadcrumb">
             <li class="breadcrumb-item">
-                <a href="{% url 'expenses'%}">Expenses</a>
+                <a href="{% url 'expenses' %}">Expenses</a>
             </li>
             <li class="breadcrumb-item active" aria-current="page">Add Expenses</li>
         </ol>
@@ -18,16 +18,17 @@
     <div class="card">
         <div class="card-body">
             <form action="{% url 'add-expenses' %}" method="post" id="expense-form">
-                {% include 'partials/_messages.html'%}
+                {% include 'partials/_messages.html' %}
                 {% csrf_token %}
                 <div class="form-group">
-                    <label for="">Amount</label>
-                    <input type="number" class="form-control form-control-sm" name="amount" value="{{values.amount}}" />
+                    <label for="amount-input">Amount</label>
+                    <input type="number" step="0.01" min="0.01" class="form-control form-control-sm" name="amount"
+                        id="amount-input" value="{{ values.amount }}" required />
                 </div>
                 <div class="form-group">
-                    <label for="">Description</label>
+                    <label for="description-input">Description</label>
                     <input type="text" class="form-control form-control-sm" name="description" id="description-input"
-                        value="{{values.description}}" />
+                        value="{{ values.description }}" maxlength="2000" autocomplete="off" required />
 
                     <!-- Loading indicator -->
                     <div id="loading-indicator" style="display: none;">
@@ -35,30 +36,21 @@
                     </div>
 
                     <!-- Predicted category display -->
-                    <!-- <div id="predicted-category" style="margin-top: 5px;"></div> -->
+                    <div id="predicted-category" class="small text-muted" style="margin-top: 5px;"></div>
                 </div>
-                <!-- <div class="form-group">
-                    <label for="">Category</label>
-                    <select class="form-control" name="category" id="category-select">
-                        {% for category in categories%}
-                        <option name="category" value="{{category.name}}">{{category.name}}</option>
-                        {% endfor %}
-                    </select>
-                </div> -->
                 <input type="hidden" name="initial_predicted_category" id="initial-predicted-category"
-                    value="{{predicted_category}}">
-
+                    value="{{ predicted_category }}">
 
                 <div class="form-group">
-                    <label for="">Category</label>
+                    <label for="category-input">Category</label>
                     <input type="text" class="form-control" name="category" id="category-input"
-                        value="{{values.category}}" />
+                        value="{{ values.category }}" maxlength="266" required />
                 </div>
 
-
                 <div class="form-group">
-                    <label for="">Date of Expense</label>
-                    <input type="date" class="form-control form-control-sm" name="expense_date" />
+                    <label for="expense-date-input">Date of Expense</label>
+                    <input type="date" class="form-control form-control-sm" name="expense_date"
+                        id="expense-date-input" value="{{ values.expense_date }}" required />
                 </div>
 
                 <input type="submit" id="btn" value="Submit" class="btn btn-primary btn-primary-sm" />
@@ -68,62 +60,70 @@
 </div>
 {% endblock content %}
 
-<!-- Add JavaScript to make category predictions -->
 {% block js %}
+(function () {
+    const descriptionInput = document.getElementById("description-input");
+    const categoryInput = document.getElementById("category-input");
+    const loadingIndicator = document.getElementById("loading-indicator");
+    const predictedCategoryDiv = document.getElementById("predicted-category");
+    if (!descriptionInput || !categoryInput) return;
 
+    const getCookie = (name) => {
+        const value = `; ${document.cookie}`;
+        const parts = value.split(`; ${name}=`);
+        if (parts.length === 2) return parts.pop().split(";").shift();
+        return "";
+    };
 
+    let debounceTimer = null;
+    let requestCounter = 0;
 
-// Function to predict category based on description
-function predictCategory() {
-const description = document.getElementById('description-input').value;
-if (description) {
-// Display the loading indicator
-document.getElementById('loading-indicator').style.display = 'inline';
+    const setLoading = (visible) => {
+        if (loadingIndicator) loadingIndicator.style.display = visible ? "inline" : "none";
+    };
 
-// Send a request to your server to predict the category
-const formData = new FormData();
-formData.append('description', description);
-fetch('{% url "predict-category" %}', {
-method: 'POST',
-body: formData,
-headers: {
-'X-CSRFToken': getCookie('csrftoken')
-},
-})
-.then(response => response.json())
-.then(data => {
-// Hide the loading indicator
-document.getElementById('loading-indicator').style.display = 'none';
+    const predictCategory = () => {
+        const description = descriptionInput.value.trim();
+        if (!description) {
+            if (predictedCategoryDiv) predictedCategoryDiv.textContent = "";
+            return;
+        }
 
-// Update the category select input with the predicted category
-const categorySelect = document.getElementById('category-input');
-setTimeout(()=>{
-categorySelect.value = data.predicted_category;
-categorySelect.style.color="black";
-},3000);
-categorySelect.value="Predicting Category...."
-categorySelect.style.color="green";
-// Display the predicted category below the description input
-const predictedCategoryDiv = document.getElementById('predicted-category');
-predictedCategoryDiv.innerHTML = `Predicted Category: ${data.predicted_category}`;
-})
-.catch(error => {
-<!-- console.error('Error predicting category:', error); -->
-// Hide the loading indicator in case of an error
-document.getElementById('loading-indicator').style.display = 'none';
-<!-- categoryInput.value = data.predicted_category; -->
-});
-}
-}
+        const requestId = ++requestCounter;
+        setLoading(true);
 
-// Function to get the CSRF token from cookies
-function getCookie(name) {
-const value = `; ${document.cookie}`;
-const parts = value.split(`; ${name}=`);
-if (parts.length === 2) return parts.pop().split(';').shift();
-}
+        const formData = new FormData();
+        formData.append("description", description);
 
-// Listen for input changes in the description field
-const descriptionInput = document.getElementById('description-input');
-descriptionInput.addEventListener('input', predictCategory);
+        fetch("{% url 'predict-category' %}", {
+            method: "POST",
+            body: formData,
+            headers: { "X-CSRFToken": getCookie("csrftoken") },
+        })
+            .then((response) => {
+                if (!response.ok) throw new Error("Prediction unavailable");
+                return response.json();
+            })
+            .then((data) => {
+                if (requestId !== requestCounter) return;
+                setLoading(false);
+                if (data && data.predicted_category) {
+                    categoryInput.value = data.predicted_category;
+                    categoryInput.style.color = "black";
+                    if (predictedCategoryDiv) {
+                        predictedCategoryDiv.textContent = `Predicted Category: ${data.predicted_category}`;
+                    }
+                }
+            })
+            .catch(() => {
+                if (requestId !== requestCounter) return;
+                setLoading(false);
+            });
+    };
+
+    descriptionInput.addEventListener("input", () => {
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(predictCategory, 400);
+    });
+})();
 {% endblock js %}

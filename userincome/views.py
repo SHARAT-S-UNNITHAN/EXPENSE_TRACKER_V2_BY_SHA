@@ -1,83 +1,122 @@
-from django.db.models import Sum
-from django.utils import timezone
-from datetime import datetime, timedelta
-
-
-from django.shortcuts import render, redirect, HttpResponseRedirect, get_object_or_404
-from .models import Source, UserIncome
-from django.core.paginator import Paginator
-from userpreferences.models import UserPreference
-from django.contrib import messages
-from django.contrib.auth.decorators import login_required
-from django.views.decorators.http import require_POST
-import json
-from django.http import JsonResponse
-import datetime
-from django.contrib.auth.decorators import login_required
-from datetime import date, timedelta
-
-from django.shortcuts import render, redirect
-from django.contrib import messages
-from django.http import HttpResponse
-from .models import UserIncome
-from expenses.models import Expense
-from django.db.models import Sum
 import csv
-import openpyxl
+import datetime
+import json
+import logging
+import math
+from datetime import date, timedelta
 from io import BytesIO
+
+import openpyxl
+from django.contrib import messages
+from django.contrib.auth.decorators import login_required
+from django.core.paginator import Paginator
+from django.db.models import Q, Sum
+from django.db.models.functions import ExtractMonth
+from django.http import HttpResponse, HttpResponseBadRequest, JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
 from django.template.loader import get_template
+from django.utils import timezone
+from django.views.decorators.http import require_POST
 from xhtml2pdf import pisa
 
+from expenses.models import Expense
+from userpreferences.models import UserPreference
 
-from .models import UserIncome
-from django.db.models import Sum
-from django.db.models.functions import ExtractMonth
-from datetime import datetime
-# Create your views here.
+from .models import Source, UserIncome
+
+logger = logging.getLogger(__name__)
+
+MAX_AMOUNT = 1_000_000_000
+MAX_DESCRIPTION_LENGTH = 2000
+
+
+def parse_amount(raw):
+    """Return a finite, positive amount as float, or None when invalid."""
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value <= 0 or value > MAX_AMOUNT:
+        return None
+    return value
+
+
+def _parse_date(raw):
+    try:
+        return datetime.datetime.strptime(str(raw).strip(), '%Y-%m-%d').date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_search_text(request):
+    try:
+        payload = json.loads(request.body or b'{}')
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get('searchText')
+    if not isinstance(value, str):
+        return None
+    return value.strip()[:100]
+
+
+def _parse_date_range(params):
+    """Validate start_date/end_date from GET or POST. Returns (start, end, error)."""
+    start_raw = params.get('start_date')
+    end_raw = params.get('end_date')
+    start_date = _parse_date(start_raw)
+    end_date = _parse_date(end_raw)
+    if start_date is None or end_date is None:
+        return None, None, 'Please provide valid start and end dates (YYYY-MM-DD).'
+    if start_date > end_date:
+        return None, None, 'Start date cannot be greater than end date.'
+    return start_date, end_date, None
+
 
 @login_required(login_url='/authentication/login')
-
 def search_income(request):
-    if request.method == 'POST':
-        search_str = json.loads(request.body).get('searchText')
-        income = UserIncome.objects.filter(
-            amount__istartswith=search_str, owner=request.user) | UserIncome.objects.filter(
-            date__istartswith=search_str, owner=request.user) | UserIncome.objects.filter(
-            description__icontains=search_str, owner=request.user) | UserIncome.objects.filter(
-            source__icontains=search_str, owner=request.user)
-        data = income.values()
-        return JsonResponse(list(data), safe=False)
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+    search_str = _read_search_text(request)
+    if search_str is None:
+        return JsonResponse({'error': 'Invalid search request'}, status=400)
+    if not search_str:
+        return JsonResponse([], safe=False)
+
+    income = UserIncome.objects.filter(owner=request.user).filter(
+        Q(amount__istartswith=search_str)
+        | Q(date__istartswith=search_str)
+        | Q(description__icontains=search_str)
+        | Q(source__icontains=search_str)
+    ).values('amount', 'source', 'description', 'date')
+    return JsonResponse(list(income), safe=False)
 
 
 @login_required(login_url='/authentication/login')
 def index(request):
-    categories = Source.objects.filter(owner=request.user)
     income = UserIncome.objects.filter(owner=request.user)
 
     sort_order = request.GET.get('sort')
-
-    if sort_order == 'amount_asc':
-        income = income.order_by('amount')
-    elif sort_order == 'amount_desc':
-        income = income.order_by('-amount')
-    elif sort_order == 'date_asc':
-        income = income.order_by('date')
-    elif sort_order == 'date_desc':
-        income = income.order_by('-date')
+    ordering = {
+        'amount_asc': 'amount',
+        'amount_desc': '-amount',
+        'date_asc': 'date',
+        'date_desc': '-date',
+    }.get(sort_order, '-date')
+    income = income.order_by(ordering)
 
     paginator = Paginator(income, 5)
-    page_number = request.GET.get('page')
-    page_obj = Paginator.get_page(paginator, page_number)
-    try:
-        currency = UserPreference.objects.get(user=request.user).currency
-    except:
-        currency=None
-    total = page_obj.paginator.num_pages
+    page_obj = paginator.get_page(request.GET.get('page'))
+    currency = None
+    preference = UserPreference.objects.filter(user=request.user).first()
+    if preference is not None:
+        currency = preference.currency
     context = {
-        'income': income,
+        'income': page_obj,
         'page_obj': page_obj,
         'currency': currency,
-        'total': total,
+        'total': page_obj.paginator.num_pages,
         'sort_order': sort_order,
     }
     return render(request, 'income/index.html', context)
@@ -86,55 +125,52 @@ def index(request):
 @login_required(login_url='/authentication/login')
 def add_income(request):
     sources = Source.objects.filter(owner=request.user)
-    if(len(sources)==0):
-        messages.info(request,"you need to add income sources first in order to add income")
-        return HttpResponseRedirect('/account/')
+    if not sources.exists():
+        messages.info(request, "you need to add income sources first in order to add income")
+        return redirect('account')
     context = {
         'sources': sources,
-        'values': request.POST
+        'values': request.POST,
     }
     if request.method == 'GET':
         return render(request, 'income/add_income.html', context)
 
-    if request.method == 'POST':
-        amount = request.POST['amount']
-        date_str = request.POST.get('income_date')
-        if not amount:
-            messages.error(request, 'Amount is required')
-            return render(request, 'income/add_income.html', context)
-        description = request.POST['description']
-        date = request.POST['income_date']
-        source = request.POST['source']
+    if request.method != 'POST':
+        return redirect('add-income')
 
-        if not description:
-            messages.error(request, 'description is required')
-            return render(request, 'income/add_income.html', context)
+    amount = parse_amount(request.POST.get('amount'))
+    description = (request.POST.get('description') or '').strip()
+    source = (request.POST.get('source') or '').strip()
+    income_date = _parse_date(request.POST.get('income_date'))
 
-        try:
-            # Convert the date string to a datetime object and validate the date
-            date = datetime.strptime(date_str, '%Y-%m-%d').date()
-            today = datetime.now().date()
+    def error(message):
+        messages.error(request, message)
+        return render(request, 'income/add_income.html', context)
 
-            if date > today:
-                messages.error(request, 'Date cannot be in the future')
-                return render(request, 'income/add_income.html', context)
-                # return redirect('add-income', context)
+    if not request.POST.get('amount'):
+        return error('Amount is required')
+    if amount is None:
+        return error('Amount must be a positive number')
+    if not description:
+        return error('Description is required')
+    if len(description) > MAX_DESCRIPTION_LENGTH:
+        return error('Description is too long')
+    if not source or not sources.filter(name=source).exists():
+        return error('Please choose one of your income sources')
+    if income_date is None:
+        return error('Invalid date format')
+    if income_date > datetime.date.today():
+        return error('Date cannot be in the future')
 
-            UserIncome.objects.create(owner=request.user, amount=amount, date=date,
-                                      source=source, description=description)
-            messages.success(request, 'Income saved successfully')
-
-            return redirect('income')
-        except ValueError:
-            messages.error(request, 'Invalid date format')
-            return render(request, 'income/add_income.html', context)
-            # return redirect('add-income', context)
-
-        # UserIncome.objects.create(owner=request.user, amount=amount, date=date,
-        #                           source=source, description=description)
-        # messages.success(request, 'Record saved successfully')
-
-        # return redirect('income')
+    UserIncome.objects.create(
+        owner=request.user,
+        amount=amount,
+        date=income_date,
+        source=source,
+        description=description,
+    )
+    messages.success(request, 'Income saved successfully')
+    return redirect('income')
 
 
 @login_required(login_url='/authentication/login')
@@ -144,56 +180,45 @@ def income_edit(request, id):
     context = {
         'income': income,
         'values': income,
-        'sources': sources
+        'sources': sources,
     }
     if request.method == 'GET':
         return render(request, 'income/edit_income.html', context)
-    if request.method == 'POST':
-        amount = request.POST['amount']
-        date_str = request.POST.get('income_date')
+    if request.method != 'POST':
+        return redirect('income-edit', id=income.id)
 
-        if not amount:
-            messages.error(request, 'Amount is required')
-            return render(request, 'income/edit_income.html', context)
-        description = request.POST['description']
-        date = request.POST['income_date']
-        source = request.POST['source']
+    amount = parse_amount(request.POST.get('amount'))
+    description = (request.POST.get('description') or '').strip()
+    source = (request.POST.get('source') or '').strip()
+    income_date = _parse_date(request.POST.get('income_date'))
 
-        if not description:
-            messages.error(request, 'description is required')
-            return render(request, 'income/edit_income.html', context)
+    def error(message):
+        messages.error(request, message)
+        return render(request, 'income/edit_income.html', context)
 
-        try:
-            # Convert the date string to a datetime object and validate the date
-            date = datetime.strptime(date_str, '%Y-%m-%d').date()
-            today = datetime.now().date()
+    if not request.POST.get('amount'):
+        return error('Amount is required')
+    if amount is None:
+        return error('Amount must be a positive number')
+    if not description:
+        return error('Description is required')
+    if len(description) > MAX_DESCRIPTION_LENGTH:
+        return error('Description is too long')
+    if not source or not sources.filter(name=source).exists():
+        return error('Please choose one of your income sources')
+    if income_date is None:
+        return error('Invalid date format')
+    if income_date > datetime.date.today():
+        return error('Date cannot be in the future')
 
-          
-            if date > today:
-                messages.error(request, 'Date cannot be in the future')
-                return render(request, 'income/edit_income.html', context)
-                # return redirect('edit_income', context)
+    income.amount = amount
+    income.date = income_date
+    income.source = source
+    income.description = description
+    income.save()
+    messages.success(request, 'Income saved successfully')
+    return redirect('income')
 
-            income.amount = amount
-            income. date = date
-            income.source = source
-            income.description = description
-            income.save()
-            messages.success(request, 'Income saved successfully')
-
-            return redirect('income')
-        except ValueError:
-            messages.error(request, 'Invalid date format')
-            return render(request, 'income/edit_income.html', context)
-        # income.amount = amount
-        # income. date = date
-        # income.source = source
-        # income.description = description
-
-        # income.save()
-        # messages.success(request, 'Record updated  successfully')
-
-        # return redirect('income')
 
 @login_required(login_url='/authentication/login')
 @require_POST
@@ -206,88 +231,44 @@ def delete_income(request, id):
 
 @login_required(login_url='/authentication/login')
 def income_summary(request):
-    user = request.user  # Get the logged-in user
+    today = timezone.localdate()
+    incomes = UserIncome.objects.filter(owner=request.user)
 
-    today = timezone.now()
-    one_week_ago = today - timedelta(days=7)
-    first_day_of_month = today.replace(day=1)
-    first_day_of_year = today.replace(month=1, day=1)
-
-    # Query the database to get daily, weekly, monthly, and yearly income for the logged-in user
-    daily_income = user.userincome_set.filter(date=today).aggregate(Sum('amount'))['amount__sum'] or 0
-    weekly_income = user.userincome_set.filter(date__range=[one_week_ago, today]).aggregate(Sum('amount'))['amount__sum'] or 0
-    monthly_income = user.userincome_set.filter(date__month=today.month).aggregate(Sum('amount'))['amount__sum'] or 0
-    yearly_income = user.userincome_set.filter(date__year=today.year).aggregate(Sum('amount'))['amount__sum'] or 0
+    daily_income = incomes.filter(date=today).aggregate(Sum('amount'))['amount__sum'] or 0
+    weekly_income = incomes.filter(
+        date__range=[today - timedelta(days=6), today]
+    ).aggregate(Sum('amount'))['amount__sum'] or 0
+    monthly_income = incomes.filter(
+        date__year=today.year, date__month=today.month
+    ).aggregate(Sum('amount'))['amount__sum'] or 0
+    yearly_income = incomes.filter(date__year=today.year).aggregate(Sum('amount'))['amount__sum'] or 0
 
     context = {
         'daily_income': daily_income,
         'weekly_income': weekly_income,
         'monthly_income': monthly_income,
         'yearly_income': yearly_income,
-        # You can add more context data here if needed
     }
     return render(request, 'income/dashboard.html', context)
 
-# @login_required(login_url='/authentication/login')
-# def income_summary(request):
-#     today = timezone.now()
-
-#     # Calculate the date for one week ago
-#     one_week_ago = today - timedelta(days=7)
-
-#     # Calculate the first day of the current month
-#     first_day_of_month = today.replace(day=1)
-#     first_day_of_year = today.replace(month=1, day=1)
-
-#     # Query the database to get daily, weekly, and monthly income
-#     daily_income = UserIncome.objects.filter(date=today).aggregate(Sum('amount'))['amount__sum'] or 0
-#     weekly_income = UserIncome.objects.filter(date__range=[one_week_ago, today]).aggregate(Sum('amount'))['amount__sum'] or 0
-#     monthly_income = UserIncome.objects.filter(date__month=today.month).aggregate(Sum('amount'))['amount__sum'] or 0
-#     yearly_income = UserIncome.objects.filter(date__year=today.year).aggregate(Sum('amount'))['amount__sum'] or 0
-#     context = {
-#         'daily_income': daily_income,
-#         'weekly_income': weekly_income,
-#         'monthly_income': monthly_income,
-#         'yearly_income': yearly_income,
-#         # You can add more context data here if needed
-#     }
-#     return render(request,'income/dashboard.html',context)
-
-
-
-
-from datetime import datetime
 
 @login_required(login_url='/authentication/login')
 def monthly_income_data(request):
-    # Get the current year
-    current_year = datetime.now().year
+    current_year = timezone.localdate().year
+    monthly_income_data = [0] * 12
 
-    # Initialize a list to store monthly income data for the current year
-    monthly_income_data = [0] * 12  # Initialize with zeros for 12 months
-
-    # Get the monthly income data for the current year, grouped by month
     monthly_data = (
         UserIncome.objects
-        .filter(owner=request.user, date__year=current_year)  # Filter for the current year
+        .filter(owner=request.user, date__year=current_year)
         .annotate(month=ExtractMonth('date'))
         .values('month')
         .annotate(total_income=Sum('amount'))
         .order_by('month')
     )
-
-    # Populate the list with the income data
     for item in monthly_data:
-        month_index = item['month'] - 1  # Subtract 1 to convert month to zero-based index
-        monthly_income_data[month_index] = item['total_income']
+        monthly_income_data[item['month'] - 1] = item['total_income']
 
-    # Return the data as JSON
     return JsonResponse({'monthly_income_data': monthly_income_data})
-
-
-
-
-
 
 
 @login_required(login_url='/authentication/login')
@@ -296,23 +277,18 @@ def get_monthly_income(request):
     first_day_of_year = today.replace(month=1, day=1)
     last_day_of_year = today.replace(month=12, day=31)
 
-    # Create a list to hold income data for all 12 months
     monthly_data = [0] * 12
-
-    # Retrieve and fill in the actual monthly income data
     income_data = UserIncome.objects.filter(
         date__range=(first_day_of_year, last_day_of_year),
-        owner=request.user
+        owner=request.user,
     ).values('date', 'amount')
 
     for entry in income_data:
-        month = entry['date'].month - 1  # Convert month (1-12) to index (0-11)
-        monthly_data[month] = entry['amount']
+        month = entry['date'].month - 1
+        # Accumulate every entry for the month instead of overwriting it.
+        monthly_data[month] += entry['amount']
 
     return JsonResponse({'monthly_data': monthly_data})
-
-
-
 
 
 def render_to_pdf(template_path, context_dict):
@@ -327,156 +303,118 @@ def render_to_pdf(template_path, context_dict):
     return HttpResponse("Error rendering PDF", status=400)
 
 
-@login_required(login_url='/authentication/login')
-def export_pdf(request):
-    start_date = request.GET.get('start_date')
-    end_date = request.GET.get('end_date')
+def _range_or_400(params):
+    start_date, end_date, error = _parse_date_range(params)
+    if error:
+        return None, None, HttpResponseBadRequest(error)
+    return start_date, end_date, None
+
+
+def _report_context(request, start_date, end_date):
     incomes = UserIncome.objects.filter(owner=request.user, date__range=[start_date, end_date])
     expenses = Expense.objects.filter(owner=request.user, date__range=[start_date, end_date])
-    
     total_income = incomes.aggregate(Sum('amount'))['amount__sum'] or 0
     total_expense = expenses.aggregate(Sum('amount'))['amount__sum'] or 0
-    
-    savings = total_income - total_expense
-    
-    context = {
+    return {
         'incomes': incomes,
         'expenses': expenses,
         'total_income': total_income,
         'total_expense': total_expense,
-        'savings': savings,
-        'start_date': start_date,
-        'end_date': end_date,
+        'savings': total_income - total_expense,
+        'start_date': start_date.isoformat(),
+        'end_date': end_date.isoformat(),
+        'report_generated': True,
     }
-    
-    pdf = render_to_pdf('income/pdf_template.html', context)
-    return pdf
+
+
+@login_required(login_url='/authentication/login')
+def export_pdf(request):
+    start_date, end_date, error_response = _range_or_400(request.GET)
+    if error_response:
+        return error_response
+    context = _report_context(request, start_date, end_date)
+    return render_to_pdf('income/pdf_template.html', context)
+
 
 @login_required(login_url='/authentication/login')
 def report(request):
-    report_generated=False
-    return render(request, 'income/report.html',{'report_generated':report_generated})
+    return render(request, 'income/report.html', {'report_generated': False})
+
 
 @login_required(login_url='/authentication/login')
 @require_POST
 def generate_report(request):
-    if request.method == "POST":
-        start_date = request.POST.get('start_date')
-        end_date = request.POST.get('end_date')
-        user = request.user
-        report_generated=True
+    start_date, end_date, error = _parse_date_range(request.POST)
+    if error:
+        messages.error(request, error)
+        return redirect('report')
+    return render(request, 'income/report.html', _report_context(request, start_date, end_date))
 
-        if start_date > end_date:
-            messages.error(request, "Start date cannot be greater than end date.")
-            return redirect('report')
-
-        # incomes = UserIncome.objects.filter(owner=request.user, date__range=[start_date, end_date])
-        # expenses = Expense.objects.filter(owner=request.user, date__range=[start_date, end_date])
-
-        incomes = UserIncome.objects.filter(owner=user, date__range=[start_date, end_date])
-        expenses = Expense.objects.filter(owner=user, date__range=[start_date, end_date])
-
-        total_income = incomes.aggregate(Sum('amount'))['amount__sum'] or 0
-        total_expense = expenses.aggregate(Sum('amount'))['amount__sum'] or 0
-
-        savings = total_income - total_expense
-        
-        context = {
-            'incomes': incomes,
-            'expenses': expenses,
-            'total_income': total_income,
-            'total_expense': total_expense,
-            'savings': savings,
-            'start_date': start_date,
-            'end_date': end_date,
-            'report_generated':report_generated
-        }
-
-        return render(request, 'income/report.html', context)
-    else:
-        
-        return render(request, 'income/report.html')
 
 @login_required(login_url='/authentication/login')
 def export_csv(request):
-    start_date = request.GET.get('start_date')
-    end_date = request.GET.get('end_date')
-    incomes = UserIncome.objects.filter(owner=request.user, date__range=[start_date, end_date])
-    expenses = Expense.objects.filter(owner=request.user, date__range=[start_date, end_date])
-    
+    start_date, end_date, error_response = _range_or_400(request.GET)
+    if error_response:
+        return error_response
+    context = _report_context(request, start_date, end_date)
+
     response = HttpResponse(content_type='text/csv')
-    response['Content-Disposition'] = f'attachment; filename="report_{start_date}_to_{end_date}.csv'
-    
+    response['Content-Disposition'] = (
+        f'attachment; filename="report_{start_date.isoformat()}_to_{end_date.isoformat()}.csv"'
+    )
     writer = csv.writer(response)
-    
-    # Label the income section
+
     writer.writerow(['Income'])
     writer.writerow(['Date', 'Source', 'Amount'])
-    
     income_total = 0
-    for income in incomes:
+    for income in context['incomes']:
         writer.writerow([income.date, income.source, income.amount])
         income_total += income.amount
-    
-    # Display the total income
     writer.writerow(['', f'Total Income: {income_total}'])
 
-    # Label the expense section
     writer.writerow(['Expenses'])
     writer.writerow(['Date', 'Category', 'Amount'])
-    
     expense_total = 0
-    for expense in expenses:
+    for expense in context['expenses']:
         writer.writerow([expense.date, expense.category, expense.amount])
         expense_total += expense.amount
-    
-    # Add an empty line
     writer.writerow([])
-    
-    # Display the total expense
     writer.writerow(['', f'Total Expenses: {expense_total}'])
-    
+
     return response
+
 
 @login_required(login_url='/authentication/login')
 def export_xlsx(request):
-    start_date = request.GET.get('start_date')
-    end_date = request.GET.get('end_date')
-    incomes = UserIncome.objects.filter(owner=request.user, date__range=[start_date, end_date])
-    expenses = Expense.objects.filter(owner=request.user, date__range=[start_date, end_date])
-    
+    start_date, end_date, error_response = _range_or_400(request.GET)
+    if error_response:
+        return error_response
+    context = _report_context(request, start_date, end_date)
+
     response = HttpResponse(content_type='application/ms-excel')
-    response['Content-Disposition'] = f'attachment; filename="report_{start_date}_to_{end_date}.xlsx"'
-    
+    response['Content-Disposition'] = (
+        f'attachment; filename="report_{start_date.isoformat()}_to_{end_date.isoformat()}.xlsx"'
+    )
+
     wb = openpyxl.Workbook()
     ws = wb.active
-    
-    # Label the income section
+
     ws.append(['Income'])
     ws.append(['Date', 'Source', 'Amount'])
-    
     income_total = 0
-    for income in incomes:
+    for income in context['incomes']:
         ws.append([income.date, income.source, income.amount])
         income_total += income.amount
-    
-    # Display the total income
     ws.append(['', f'Total Income: {income_total}'])
 
-    # Label the expense section
     ws.append(['Expenses'])
     ws.append(['Date', 'Category', 'Amount'])
-    
     expense_total = 0
-    for expense in expenses:
+    for expense in context['expenses']:
         ws.append([expense.date, expense.category, expense.amount])
         expense_total += expense.amount
-    
-    # Add an empty line
     ws.append([])
-    
-    # Display the total expense
     ws.append(['', f'Total Expenses: {expense_total}'])
-    
+
     wb.save(response)
     return response

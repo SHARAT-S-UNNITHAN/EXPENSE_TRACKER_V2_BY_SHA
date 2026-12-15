@@ -1,47 +1,77 @@
 const searchField = document.querySelector("#searchField");
-
 const tableOutput = document.querySelector(".table-output");
 const appTable = document.querySelector(".app-table");
 const paginationContainer = document.querySelector(".pagination-container");
-tableOutput.style.display = "none";
 const noResults = document.querySelector(".no-results");
 const tbody = document.querySelector(".table-body");
 
-searchField.addEventListener("keyup", (e) => {
-  const searchValue = e.target.value;
+const escapeHtml = (value) =>
+  String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 
-  if (searchValue.trim().length > 0) {
-    paginationContainer.style.display = "none";
-    tbody.innerHTML = "";
-    fetch("/income/search-income", {
-      body: JSON.stringify({ searchText: searchValue }),
-      method: "POST",
-    })
-      .then((res) => res.json())
-      .then((data) => {
-        console.log("data", data);
-        appTable.style.display = "none";
-        tableOutput.style.display = "block";
+const getCookie = (name) => {
+  const value = `; ${document.cookie}`;
+  const parts = value.split(`; ${name}=`);
+  if (parts.length === 2) return parts.pop().split(";").shift();
+  return "";
+};
 
-        if (data.length === 0) {
-          noResults.style.display = "block";
-          tableOutput.style.display = "none";
-        } else {
-          noResults.style.display = "none";
-          data.forEach((item) => {
-            tbody.innerHTML += `
+if (searchField && tableOutput && appTable && paginationContainer && noResults && tbody) {
+  tableOutput.style.display = "none";
+
+  searchField.addEventListener("keyup", (e) => {
+    const searchValue = e.target.value;
+
+    if (searchValue.trim().length > 0) {
+      paginationContainer.style.display = "none";
+      tbody.innerHTML = "";
+      fetch("/income/search-income", {
+        body: JSON.stringify({ searchText: searchValue }),
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRFToken": getCookie("csrftoken"),
+        },
+      })
+        .then((res) => {
+          if (!res.ok) throw new Error("Search request failed");
+          return res.json();
+        })
+        .then((data) => {
+          appTable.style.display = "none";
+          tableOutput.style.display = "block";
+
+          if (!Array.isArray(data) || data.length === 0) {
+            noResults.style.display = "block";
+            tableOutput.style.display = "none";
+          } else {
+            noResults.style.display = "none";
+            data.forEach((item) => {
+              // Escape every value: descriptions/sources are user supplied.
+              tbody.innerHTML += `
                 <tr>
-                <td>${item.amount}</td>
-                <td>${item.source}</td>
-                <td>${item.description}</td>
-                <td>${item.date}</td>
+                <td>${escapeHtml(item.amount)}</td>
+                <td>${escapeHtml(item.source)}</td>
+                <td>${escapeHtml(item.description)}</td>
+                <td>${escapeHtml(item.date)}</td>
                 </tr>`;
-          });
-        }
-      });
-  } else {
-    tableOutput.style.display = "none";
-    appTable.style.display = "block";
-    paginationContainer.style.display = "block";
-  }
-});
+            });
+          }
+        })
+        .catch(() => {
+          appTable.style.display = "none";
+          tableOutput.style.display = "none";
+          noResults.style.display = "block";
+        });
+    } else {
+      tableOutput.style.display = "none";
+      appTable.style.display = "block";
+      paginationContainer.style.display = "block";
+      noResults.style.display = "none";
+    }
+  });
+}

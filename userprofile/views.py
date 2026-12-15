@@ -25,7 +25,7 @@ def addSource(request):
     new_source = request.POST.get('Source', '').strip()
     if not new_source:
         messages.error(request, 'Income source cannot be empty.')
-    elif len(new_source) > 266:
+    elif len(new_source) > 255:
         messages.error(request, 'Income source is too long.')
     elif Source.objects.filter(name=new_source, owner=request.user).exists():
         messages.warning(request, 'Income source already exists.')
