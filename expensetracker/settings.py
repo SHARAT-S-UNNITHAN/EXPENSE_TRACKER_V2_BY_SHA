@@ -157,17 +157,25 @@ MESSAGE_TAGS = {
 }
 
 # Email Settings
-
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
-EMAIL_HOST = 'smtp.gmail.com'
-EMAIL_PORT = 587
-EMAIL_USE_TLS = True
+# Override EMAIL_BACKEND (for example with the console backend) for local
+# development; production defaults to SMTP over TLS with a bounded timeout.
+EMAIL_BACKEND = os.environ.get(
+    'EMAIL_BACKEND', 'django.core.mail.backends.smtp.EmailBackend'
+)
+EMAIL_HOST = os.environ.get('EMAIL_HOST', 'smtp.gmail.com')
+EMAIL_PORT = int(os.environ.get('EMAIL_PORT', '587'))
+EMAIL_USE_TLS = env_bool('EMAIL_USE_TLS', True)
+EMAIL_TIMEOUT = int(os.environ.get('EMAIL_TIMEOUT', '10'))
 EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER")
 EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD")
-DEFAULT_FROM_EMAIL = 'sharatsunnithan3@gmail.com'
+DEFAULT_FROM_EMAIL = (
+    os.environ.get('DEFAULT_FROM_EMAIL')
+    or EMAIL_HOST_USER
+    or 'webmaster@localhost'
+)
 
-CELERY_BROKER_URL = 'redis://localhost:6379/0'
-CELERY_RESULT_BACKEND = 'redis://localhost:6379/0'
+CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', 'redis://localhost:6379/0')
+CELERY_RESULT_BACKEND = os.environ.get('CELERY_RESULT_BACKEND', CELERY_BROKER_URL)
 
 # Baseline browser security; configure the production hostname in DJANGO_ALLOWED_HOSTS.
 # Cookies default to HTTPS-only unless DEBUG is enabled. Set SESSION_COOKIE_SECURE /
@@ -193,10 +201,16 @@ CSRF_TRUSTED_ORIGINS = [
     if origin.strip()
 ]
 
-# Cache used for login throttling (Django's in-process default requires no setup).
+# Cache used for login/registration throttling. The in-process default needs no
+# setup, but deployments with multiple workers should point DJANGO_CACHE_BACKEND
+# at a shared cache (for example the database cache after running
+# `manage.py createcachetable`) so limits apply across all processes.
 CACHES = {
     'default': {
-        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
-        'LOCATION': 'expense-tracker',
+        'BACKEND': os.environ.get(
+            'DJANGO_CACHE_BACKEND',
+            'django.core.cache.backends.locmem.LocMemCache',
+        ),
+        'LOCATION': os.environ.get('DJANGO_CACHE_LOCATION', 'expense-tracker'),
     }
 }

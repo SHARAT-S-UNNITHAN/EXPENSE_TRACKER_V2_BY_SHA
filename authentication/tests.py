@@ -81,3 +81,60 @@ class LoginThrottleTests(TestCase):
             self.assertEqual(response.status_code, 200)
         response = self.client.post(reverse('login'), {'username': 'throttle-user', 'password': 'Correct-Pass-42!'})
         self.assertEqual(response.status_code, 429)
+
+
+from unittest.mock import patch
+
+from django.core import mail
+from django.test import override_settings
+
+
+@override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+class RegistrationThrottleTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_activation_emails_are_throttled_per_ip(self):
+        with patch('authentication.views.REGISTRATION_MAX_EMAILS', 2):
+            for index in range(2):
+                response = self.client.post(
+                    reverse('register'),
+                    {
+                        'username': f'newuser{index}',
+                        'email': f'newuser{index}@example.com',
+                        'password': 'Very-Strong-Pass-42!',
+                    },
+                    REMOTE_ADDR='203.0.113.5',
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(User.objects.filter(username=f'newuser{index}').exists())
+
+            response = self.client.post(
+                reverse('register'),
+                {
+                    'username': 'newuser2',
+                    'email': 'newuser2@example.com',
+                    'password': 'Very-Strong-Pass-42!',
+                },
+                REMOTE_ADDR='203.0.113.5',
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(User.objects.filter(username='newuser2').exists())
+            self.assertEqual(len(mail.outbox), 2)
+
+            # A different client address is not affected by the first IP's quota.
+            response = self.client.post(
+                reverse('register'),
+                {
+                    'username': 'newuser2',
+                    'email': 'newuser2@example.com',
+                    'password': 'Very-Strong-Pass-42!',
+                },
+                REMOTE_ADDR='203.0.113.6',
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(User.objects.filter(username='newuser2').exists())
+            self.assertEqual(len(mail.outbox), 3)

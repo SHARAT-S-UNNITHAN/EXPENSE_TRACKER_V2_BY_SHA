@@ -1,8 +1,12 @@
 from datetime import date
+from io import BytesIO
 
+import openpyxl
 from django.contrib.auth.models import User
 from django.test import TestCase
 from django.urls import reverse
+
+from expenses.models import Expense
 
 from .models import Source, UserIncome
 
@@ -114,3 +118,36 @@ class IncomeValidationTests(TestCase):
         UserIncome.objects.create(owner=self.user, amount=50, date=today, description='b', source='Salary')
         response = self.client.get(reverse('get_monthly_data'))
         self.assertEqual(response.json()['monthly_data'][today.month - 1], 150)
+
+
+class ExportFormulaInjectionTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='export-user', password='test-password-123')
+        self.client.force_login(self.user)
+        UserIncome.objects.create(
+            owner=self.user, amount=100, date=date.today(),
+            source='=HYPERLINK("http://example.invalid")', description='income',
+        )
+        Expense.objects.create(
+            owner=self.user, amount=20, date=date.today(),
+            category='+cmd|calc', description='expense',
+        )
+        self.params = {'start_date': date.today().isoformat(), 'end_date': date.today().isoformat()}
+
+    def test_csv_neutralises_formula_like_cells(self):
+        response = self.client.get(reverse('export_csv'), self.params)
+        self.assertEqual(response.status_code, 200)
+        body = response.content.decode('utf-8')
+        self.assertIn("'=HYPERLINK", body)
+        self.assertNotIn(',=HYPERLINK', body)
+        self.assertIn("'+cmd|calc", body)
+        self.assertNotIn(',+cmd|calc', body)
+
+    def test_xlsx_stores_formula_like_cells_as_text(self):
+        response = self.client.get(reverse('export_xlsx'), self.params)
+        self.assertEqual(response.status_code, 200)
+        workbook = openpyxl.load_workbook(BytesIO(response.content), data_only=False)
+        sheet = workbook.active
+        values = [cell.value for row in sheet.iter_rows() for cell in row]
+        self.assertIn('\'=HYPERLINK("http://example.invalid")', values)
+        self.assertIn("'+cmd|calc", values)

@@ -28,6 +28,11 @@ EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
 LOGIN_MAX_ATTEMPTS = 5
 LOGIN_LOCKOUT_SECONDS = 15 * 60
 
+# Limit activation-email sends per client IP so registration cannot be abused
+# to flood arbitrary inboxes or exhaust the configured mail quota.
+REGISTRATION_MAX_EMAILS = 10
+REGISTRATION_WINDOW_SECONDS = 60 * 60
+
 
 def _client_ip(request):
     # REMOTE_ADDR cannot be spoofed by the client (unlike X-Forwarded-For unless
@@ -107,6 +112,15 @@ class RegistrationView(View):
                 messages.error(request, error)
             return render(request, 'authentication/register.html', context)
 
+        throttle_key = f'registration-emails:{_client_ip(request)}'
+        emails_sent = cache.get(throttle_key, 0)
+        if emails_sent >= REGISTRATION_MAX_EMAILS:
+            messages.error(
+                request,
+                'Too many registration attempts from this address. Please try again later.',
+            )
+            return render(request, 'authentication/register.html', context)
+
         try:
             with transaction.atomic():
                 user = User.objects.create_user(
@@ -139,6 +153,7 @@ class RegistrationView(View):
             )
             return render(request, 'authentication/register.html', context)
 
+        cache.set(throttle_key, emails_sent + 1, REGISTRATION_WINDOW_SECONDS)
         messages.success(
             request,
             'Account created successfully. An email with activation link has been sent to your email.',

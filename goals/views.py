@@ -3,6 +3,7 @@ from django.contrib.auth.decorators import login_required
 from django.views.decorators.http import require_POST
 from django.contrib import messages
 from django.core.mail import send_mail
+from django.db import transaction
 
 from .models import Goal
 from .forms import GoalForm, AddAmountForm
@@ -36,28 +37,37 @@ def list_goals(request):
 @login_required(login_url='/authentication/login')
 @require_POST
 def add_amount(request, goal_id):
-    goal = get_object_or_404(Goal, pk=goal_id, owner=request.user)
     form = AddAmountForm(request.POST)
     if not form.is_valid():
         messages.error(request, 'Please enter a valid amount.')
         return redirect('list_goals')
 
     additional_amount = form.cleaned_data['additional_amount']
-    amount_required = goal.amount_to_save - goal.current_saved_amount
-    if additional_amount <= 0:
-        messages.error(request, 'The amount must be greater than zero.')
-    elif additional_amount > amount_required:
-        messages.error(request, f'The maximum amount needed to achieve this goal is {amount_required}.')
-    else:
-        goal.current_saved_amount += additional_amount
-        if goal.current_saved_amount == goal.amount_to_save:
-            send_congratulatory_email(request.user.email, goal)
-            goal.delete()
-            messages.success(request, 'Congratulations! You have achieved your goal.')
+    completed_goal = None
+    with transaction.atomic():
+        # Serialise concurrent contributions on databases that support row locks
+        # (SQLite ignores select_for_update but still wraps the update in a transaction).
+        goal = get_object_or_404(
+            Goal.objects.select_for_update(), pk=goal_id, owner=request.user
+        )
+        amount_required = goal.amount_to_save - goal.current_saved_amount
+        if additional_amount <= 0:
+            messages.error(request, 'The amount must be greater than zero.')
+        elif additional_amount > amount_required:
+            messages.error(request, f'The maximum amount needed to achieve this goal is {amount_required}.')
         else:
-            goal.save()
-            messages.success(request, f'Amount successfully added. Total saved amount: {goal.current_saved_amount}.')
-            messages.info(request, f'Amount required to reach goal: {amount_required - additional_amount}.')
+            goal.current_saved_amount += additional_amount
+            if goal.current_saved_amount == goal.amount_to_save:
+                completed_goal = goal
+                goal.delete()
+            else:
+                goal.save()
+                messages.success(request, f'Amount successfully added. Total saved amount: {goal.current_saved_amount}.')
+                messages.info(request, f'Amount required to reach goal: {amount_required - additional_amount}.')
+
+    if completed_goal is not None:
+        send_congratulatory_email(request.user.email, completed_goal)
+        messages.success(request, 'Congratulations! You have achieved your goal.')
     return redirect('list_goals')
 
 

@@ -28,6 +28,14 @@ logger = logging.getLogger(__name__)
 
 MAX_AMOUNT = 1_000_000_000
 MAX_DESCRIPTION_LENGTH = 2000
+SPREADSHEET_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+
+
+def _safe_spreadsheet_value(value):
+    """Neutralise strings that spreadsheet apps would treat as formulas."""
+    if isinstance(value, str) and value.startswith(SPREADSHEET_FORMULA_PREFIXES):
+        return "'" + value
+    return value
 
 
 def parse_amount(raw):
@@ -273,7 +281,7 @@ def monthly_income_data(request):
 
 @login_required(login_url='/authentication/login')
 def get_monthly_income(request):
-    today = date.today()
+    today = timezone.localdate()
     first_day_of_year = today.replace(month=1, day=1)
     last_day_of_year = today.replace(month=12, day=31)
 
@@ -368,7 +376,11 @@ def export_csv(request):
     writer.writerow(['Date', 'Source', 'Amount'])
     income_total = 0
     for income in context['incomes']:
-        writer.writerow([income.date, income.source, income.amount])
+        writer.writerow([
+            income.date,
+            _safe_spreadsheet_value(income.source),
+            income.amount,
+        ])
         income_total += income.amount
     writer.writerow(['', f'Total Income: {income_total}'])
 
@@ -376,7 +388,11 @@ def export_csv(request):
     writer.writerow(['Date', 'Category', 'Amount'])
     expense_total = 0
     for expense in context['expenses']:
-        writer.writerow([expense.date, expense.category, expense.amount])
+        writer.writerow([
+            expense.date,
+            _safe_spreadsheet_value(expense.category),
+            expense.amount,
+        ])
         expense_total += expense.amount
     writer.writerow([])
     writer.writerow(['', f'Total Expenses: {expense_total}'])
@@ -403,7 +419,11 @@ def export_xlsx(request):
     ws.append(['Date', 'Source', 'Amount'])
     income_total = 0
     for income in context['incomes']:
-        ws.append([income.date, income.source, income.amount])
+        ws.append([
+            income.date,
+            _safe_spreadsheet_value(income.source),
+            income.amount,
+        ])
         income_total += income.amount
     ws.append(['', f'Total Income: {income_total}'])
 
@@ -411,7 +431,11 @@ def export_xlsx(request):
     ws.append(['Date', 'Category', 'Amount'])
     expense_total = 0
     for expense in context['expenses']:
-        ws.append([expense.date, expense.category, expense.amount])
+        ws.append([
+            expense.date,
+            _safe_spreadsheet_value(expense.category),
+            expense.amount,
+        ])
         expense_total += expense.amount
     ws.append([])
     ws.append(['', f'Total Expenses: {expense_total}'])

@@ -22,20 +22,27 @@ FORECAST_STEPS = 30
 
 
 def _forecast_context(expenses):
-    data = pd.DataFrame({
-        'Date': [expense.date for expense in expenses],
+    raw = pd.DataFrame({
+        'Date': pd.to_datetime([expense.date for expense in expenses]),
         'Expenses': [float(expense.amount) for expense in expenses],
         'Category': [expense.category for expense in expenses],
     })
-    data.set_index('Date', inplace=True)
-    data.sort_index(inplace=True)
 
-    model = ARIMA(data['Expenses'].values, order=(5, 1, 0))
+    # ARIMA needs an evenly spaced series: aggregate multiple expenses on the
+    # same day and fill days without spending with zeros up to today.
+    daily = raw.groupby('Date')['Expenses'].sum().sort_index()
+    current_date = now().date()
+    today = pd.Timestamp(current_date)
+    full_index = pd.date_range(start=daily.index[0], end=max(today, daily.index[-1]), freq='D')
+    daily = daily.reindex(full_index, fill_value=0.0)
+
+    model = ARIMA(daily.values, order=(5, 1, 0))
     model_fit = model.fit()
 
     forecast = model_fit.forecast(steps=FORECAST_STEPS)
-    current_date = now().date()
-    forecast_index = pd.date_range(start=current_date + pd.DateOffset(days=1), periods=FORECAST_STEPS, freq='D')
+    forecast_index = pd.date_range(
+        start=today + pd.DateOffset(days=1), periods=FORECAST_STEPS, freq='D'
+    )
     forecast_values = np.asarray(forecast, dtype=float)
 
     forecast_data = pd.DataFrame({
@@ -48,7 +55,7 @@ def _forecast_context(expenses):
     # shared static file that other visitors could download.
     figure, axes = plt.subplots(figsize=(10, 6))
     try:
-        axes.plot(pd.to_datetime(data.index), data['Expenses'], label='Previous Expenses')
+        axes.plot(daily.index, daily.values, label='Previous Expenses')
         axes.plot(forecast_index, forecast_values, label='Forecasted Expenses', color='red')
         axes.set_xlabel('Date')
         axes.set_ylabel('Expenses')
@@ -64,7 +71,7 @@ def _forecast_context(expenses):
     return {
         'forecast_data': forecast_data_list,
         'total_forecasted_expenses': float(np.sum(forecast_values)),
-        'category_forecasts': data.groupby('Category')['Expenses'].sum().to_dict(),
+        'category_forecasts': raw.groupby('Category')['Expenses'].sum().to_dict(),
         'plot_data': plot_data,
     }
 

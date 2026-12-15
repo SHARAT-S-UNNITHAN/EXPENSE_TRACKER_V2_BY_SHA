@@ -71,3 +71,36 @@ class GoalValidationTests(TestCase):
         goal.amount_to_save = 100
         goal.current_saved_amount = 250
         self.assertEqual(goal.calculate_progress()['saved_percentage'], 100)
+
+
+from unittest.mock import patch
+
+from django.urls import reverse
+
+
+class GoalContributionTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='goal-contrib', password='test-password-123')
+        self.client.force_login(self.user)
+        self.goal = Goal.objects.create(
+            owner=self.user, name='Camera', start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31), amount_to_save='100.00',
+            current_saved_amount='40.00',
+        )
+
+    @patch('goals.views.send_congratulatory_email')
+    def test_add_amount_completes_and_removes_goal(self, mock_email):
+        response = self.client.post(
+            reverse('add_amount', args=[self.goal.pk]), {'additional_amount': '60.00'}
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(Goal.objects.filter(pk=self.goal.pk).exists())
+        mock_email.assert_called_once()
+
+    def test_add_amount_rejects_overpayment(self):
+        response = self.client.post(
+            reverse('add_amount', args=[self.goal.pk]), {'additional_amount': '70.00'}
+        )
+        self.assertEqual(response.status_code, 302)
+        self.goal.refresh_from_db()
+        self.assertEqual(self.goal.current_saved_amount, 40)
